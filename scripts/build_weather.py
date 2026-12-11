@@ -407,7 +407,7 @@ def fetch_qpf(cells):
                       "temperature_2m_max,temperature_2m_min,wind_speed_10m_max,"
                       "wind_gusts_10m_max"),   # 2026-10-21：達哥要風力以陣風為主
             # 2026-11-14 逐時雨量：同一個請求多要逐時雨量與降雨機率（6＋2＝8 個項目、14 天，Open-Meteo 還是算 1 次）
-            "hourly": "precipitation,precipitation_probability",
+            "hourly": "precipitation,precipitation_probability,cloud_cover",   # 2026-12-11 五次自我進化 第 4 輪：多抓雲量（9 個項目，還是 1 次）
             "timezone": "Asia/Taipei",
             "forecast_days": QPF_DAYS,
         }
@@ -462,7 +462,8 @@ def _hourly(h):
     now = datetime.now(TPE).replace(minute=0, second=0, microsecond=0)
     lo, hi = now - timedelta(hours=HR_BEFORE), now + timedelta(hours=HR_AFTER)
     pr, pq = h.get("precipitation") or [], h.get("precipitation_probability") or []
-    t0, p, q = None, [], []
+    pc = h.get("cloud_cover") or []   # 2026-12-11 五次自我進化 第 4 輪
+    t0, p, q, cc = None, [], [], []
     for j, t in enumerate(ts):
         try:
             dt = datetime.fromisoformat(t).replace(tzinfo=TPE)
@@ -476,9 +477,14 @@ def _hourly(h):
         w = pq[j] if j < len(pq) else None
         p.append(None if v is None else int(round(float(v) * 10)))
         q.append(_i(w))
+        u = pc[j] if j < len(pc) else None
+        cc.append(None if u is None else int(round(float(u) / 10)))
     if t0 is None or not any(v is not None for v in p):
         return None
-    return {"t0": t0.isoformat(timespec="minutes"), "p": p, "q": q}
+    out = {"t0": t0.isoformat(timespec="minutes"), "p": p, "q": q}
+    if any(v is not None for v in cc):
+        out["c"] = cc   # 雲量 ÷10（0–10）
+    return out
 
 
 def compose_rainhr(camps, info, generated):
