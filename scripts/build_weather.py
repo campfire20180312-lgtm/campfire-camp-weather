@@ -1125,9 +1125,10 @@ def compose(camps, locs, elev, generated, rain=None, rain_time=None, quakes=None
         # 模式格點有自己的高度，所以遞減率是從格點高度修到營地高度，不是用鄉鎮預報點。
         if qdays:
             have = set(d["dt"] for d in days)
+            first = min(have) if have else None   # 2026-12-11 五次自我進化 第 2 輪：比氣象署第一天還早的模式日子（快取裡的昨天）不補
             dh2 = (c["e"] or 0) - (q.get("e") if q.get("e") is not None else (c["e"] or 0))
             for dt in sorted(qdays):
-                if dt in have:
+                if dt in have or (first and dt < first):
                     continue
                 v = qdays[dt]
                 hi, lo = v.get("hi"), v.get("lo")
@@ -1147,6 +1148,7 @@ def compose(camps, locs, elev, generated, rain=None, rain_time=None, quakes=None
                     "gn": v.get("gn"),
                     "wm": v.get("wm"),
                 })
+            days.sort(key=lambda d: d["dt"])   # 2026-12-11 五次自我進化 第 2 輪
         if rain:
             st = min(rain, key=lambda s: haversine(c["la"], c["lo"], s["lat"], s["lon"]))
             out_camps[-1]["rain"] = {
@@ -1402,6 +1404,10 @@ def check(camps):
                            % (filled, total))
     rain = sum(1 for c in camps for d in c["days"]
                if d["popd"] is not None or d["popn"] is not None)
+    # 2026-12-11 五次自我進化 第 2 輪：日期要由小到大、不重複
+    disorder = [c["n"] for c in camps if [d["dt"] for d in c["days"]] != sorted(set(d["dt"] for d in c["days"]))]
+    if disorder:
+        raise RuntimeError("%d 個營地的日期順序亂掉或重複，例如 %s" % (len(disorder), disorder[0]))
     if rain < total * 0.25:
         raise RuntimeError("降雨機率缺值太多（%d/%d）" % (rain, total))
 
