@@ -6,7 +6,7 @@
 2. 查未來三個週末的週五、週六晚還剩幾帳（--days N：改查從今晚起連續 N 晚，每一晚都存）
    2026-11-02 達哥：正式設定從 61 晚延長到 120 晚
    - 露營樂：POST /ajax_store/daily_stocks_query，回每天剩餘帳數（Sum_Stocks，含所有營位型態）
-   - 亞洲露營：API enable-rooms 取營位名稱（自備帳篷＝自搭帳），rooms-period-price-availability 取每晚剩餘
+   - 亞洲露營：2026-12-17 起用合作 API（ASIACAMP_KEY），一次拿全部營區；沒有金鑰或失敗才用舊的 enable-rooms＋rooms-period-price-availability
    - 玩露TRIP：營區頁拿 CSRF 再 POST checkAvailability，回可訂營位；房間、露營車、狩獵帳不算
    - 愛露營：月曆資料走 Firestore 即時連線，用 Playwright 開營區頁讀月曆（剩幾帳／滿／公休）
 3. 輸出 docs/avail.json：
@@ -158,6 +158,70 @@ def q_asiacamp(sess, cid, nights):
         if s <= nights[-1]:
             time.sleep(0.6)
     return [per.get(n.isoformat()) for n in nights]
+
+
+# ---------------------------------------------------------------- 亞洲露營（合作 API）
+# 2026-12-17 達哥：改用 Asiacamp 給營火部落的合作 API（金鑰放 GitHub Secrets 的 ASIACAMP_KEY，不放網頁）
+# 一次請求拿全部可訂營區、最多 120 晚；限流每分鐘 2 次、每 24 小時 20 次，所以一天只呼叫一次
+# 只算自搭帳：bed_types 有「自備帳篷」才算
+# （12/17 實測：自搭帳的 bed_types 是 ["自備帳篷"]；用名稱「營位」判斷會把「美式露營車-獨立營位」「不搭帳營位【四人房】」誤算進來，所以只看床型）
+ACP = "https://asiacamp.bvtrip.tw/api/partner/v1/availability"
+AC_INFO = {}    # 給 log 與 avail.json 用：營區名稱、縣市、訂位網址、有沒有自搭帳
+
+
+def q_asiacamp_partner(nights):
+    key = os.environ.get("ASIACAMP_KEY", "").strip()
+    if not key:
+        raise RuntimeError("沒有 ASIACAMP_KEY")
+    params = {"start": nights[0].isoformat(), "end": nights[-1].isoformat()}
+    hdr = {"Authorization": "Bearer " + key, "Accept": "application/json", "User-Agent": "campfiretw-avail/1.0"}
+    r = None
+    for i in range(2):
+        r = requests.get(ACP, params=params, headers=hdr, timeout=180)
+        if r.status_code == 429 and i == 0:
+            wait = min(int(r.headers.get("Retry-After") or 60), 120)
+            print("亞洲露營合作 API 429，等 %d 秒再試" % wait, flush=True)
+            time.sleep(wait)
+            continue
+        break
+    if r.status_code != 200:
+        try:
+            code = r.json().get("code")
+        except Exception:      # noqa: BLE001
+            code = ""
+        raise RuntimeError("合作 API 回 %d %s" % (r.status_code, code))
+    js = r.json()
+    out = {}
+    idx = {n.isoformat(): i for i, n in enumerate(nights)}
+    for c in js.get("camps") or []:
+        cid = str(c.get("camp_id"))
+        rooms = [rm for rm in (c.get("rooms") or [])
+                 if "自備帳篷" in (rm.get("bed_types") or [])]
+        tags = [t.get("id") for t in (c.get("tags") or [])]
+        AC_INFO[cid] = {"name": c.get("name"), "county": c.get("county"), "url": c.get("booking_url"),
+                        "self": bool(rooms), "tag_self": 3 in tags}
+        if not rooms:
+            continue
+        avail = [0] * len(nights)
+        seen = [None] * len(nights)    # None＝沒資料／未開放，"a" 有可訂，"f" 滿，"c" 停售
+        for rm in rooms:
+            for nt in rm.get("nights") or []:
+                i = idx.get(nt.get("date"))
+                if i is None:
+                    continue
+                st = nt.get("status")
+                if st == "available":
+                    avail[i] += max(int(nt.get("remain") or 0), 0)
+                    seen[i] = "a"
+                elif st == "full" and seen[i] != "a":
+                    seen[i] = "f"
+                elif st == "closed" and seen[i] is None:
+                    seen[i] = "c"
+        out[cid] = [avail[i] if s == "a" else 0 if s == "f" else -1 if s == "c" else None
+                    for i, s in enumerate(seen)]
+    print("亞洲露營合作 API：%d 家可訂營區，%d 家有自搭帳營位（產生時間 %s）"
+          % (len(AC_INFO), len(out), js.get("generated_at")), flush=True)
+    return out
 
 
 # ---------------------------------------------------------------- 玩露TRIP
@@ -383,10 +447,37 @@ def main():
 
     res = {k: {} for k in jobs}
 
+    # 2026-12-17：亞洲露營改用合作 API（一次拿全部），失敗才退回舊的一家一家查
+    ac_done = False
+    if jobs["ac"] and os.environ.get("ASIACAMP_KEY", "").strip():
+        try:
+            allac = q_asiacamp_partner(nights)
+            for sid in jobs["ac"]:
+                if sid in allac:
+                    res["ac"][sid] = allac[sid]
+                    LOG["ac"][0] += 1
+                else:
+                    LOG["ac"][1] += 1
+            ac_done = True
+            miss = sorted(set(jobs["ac"]) - set(allac), key=lambda x: int(x) if x.isdigit() else 0)
+            if miss:
+                print("資料庫有、合作 API 沒回（下架、停止合作或沒有自搭帳）：" + "、".join(
+                    "%s %s" % (m, (AC_INFO.get(m) or {}).get("name") or "") for m in miss))
+            new_ = [(k, v) for k, v in AC_INFO.items() if k not in jobs["ac"] and v["self"]]
+            print("合作 API 有自搭帳、資料庫還沒收的營區 %d 家：" % len(new_))
+            for k, v in sorted(new_, key=lambda x: int(x[0]) if x[0].isdigit() else 0):
+                print("  NEWAC\t%s\t%s\t%s\t%s" % (k, v["name"], v["county"] or "", v["url"] or ""))
+            urls = [v["url"] for v in AC_INFO.values() if v.get("url")]
+            print("訂位網址範例：%s（帶 utm_source=campfiretw 的 %d／%d）" % (urls[0] if urls else "", sum(1 for u in urls if "utm_source=campfiretw" in u), len(urls)))
+        except Exception as e:      # noqa: BLE001
+            print("::warning::亞洲露營合作 API 失敗，改用舊的查法：%s" % str(e)[:160])
+
     def run_plain(keys):
         sess = requests.Session()
         sess.headers.update({"User-Agent": UA, "Accept-Language": "zh-TW,zh;q=0.9"})
         for k in keys:
+            if k == "ac" and ac_done:
+                continue
             fn = {"ec": q_easycamp, "ac": q_asiacamp, "ct": q_camptrip}[k]
             t_k = time.time()
             for n_, sid in enumerate(sorted(jobs[k])):
@@ -437,6 +528,7 @@ def main():
     doc = {"generated": now.isoformat(timespec="minutes"),
            "nights": [n.isoformat() for n in nights],
            "log": LOG,
+           "acu": {k: v["url"] for k, v in AC_INFO.items() if k in jobs["ac"] and v.get("url")},
            "c": out}
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
