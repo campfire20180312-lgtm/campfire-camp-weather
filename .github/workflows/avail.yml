@@ -60,6 +60,8 @@ jobs:
           LIMIT: ${{ inputs.limit }}
           WEEKENDS: ${{ inputs.weekends }}
           DAYS: ${{ inputs.days }}
+          # 2026-12-17 達哥：亞洲露營改用合作 API，金鑰存在儲存庫 Secrets（ASIACAMP_KEY），不寫在檔案裡
+          ASIACAMP_KEY: ${{ secrets.ASIACAMP_KEY }}
         run: |
           W="${WEEKENDS:-3}"
           D="${DAYS:-0}"
